@@ -307,7 +307,7 @@ sequenceDiagram
     MQ->>P: ProcessPaymentConsumer (Inbox chống trùng)
     P->>P: Payment + 2 bút toán sổ cái (debit/credit)
     P->>MQ: Publish PaymentSucceededV1 / PaymentFailedV1
-    MQ->>T: PaymentSucceededConsumer, chuyến thành Paid; saga thành Completed
+    MQ->>T: PaymentSucceededConsumer, chuyến thành Paid, saga thành Completed
     T-->>Rider: SignalR tripChanged
 ```
 
