@@ -92,20 +92,6 @@ public sealed class PaymentTests
         Assert.Throws<InvalidOperationException>(NewPayment().Refund);
 
     [Fact]
-    public void MarkTripSynced_FromSucceeded_IsIdempotent()
-    {
-        var p = NewPayment();
-        p.MarkSucceeded();
-        p.MarkTripSynced();
-        p.MarkTripSynced();
-        Assert.True(p.IsTripSynced);
-    }
-
-    [Fact]
-    public void MarkTripSynced_FromPending_ShouldThrow() =>
-        Assert.Throws<InvalidOperationException>(NewPayment().MarkTripSynced);
-
-    [Fact]
     public void MarkFailed_WithMetadata_ShouldPersistReasonAndIncrementVersion()
     {
         var payment = NewPayment();

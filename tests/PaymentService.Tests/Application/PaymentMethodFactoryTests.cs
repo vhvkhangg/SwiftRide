@@ -13,6 +13,9 @@ public sealed class PaymentMethodFactoryTests
 {
     private static readonly TripSnapshot Trip = new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 50_000m, default);
 
+    internal static PaymentMethodFactory Factory() =>
+        new([new WalletPaymentMethod(), new CardPaymentMethod()]);
+
     private static CreatePaymentRequest Request(decimal amount, PaymentMethodType method) =>
         new(Trip.Id, amount, "key", "rider-x", "driver-y", method);
 
@@ -21,7 +24,7 @@ public sealed class PaymentMethodFactoryTests
     [InlineData(PaymentMethodType.Card, typeof(CardPaymentMethod))]
     public void Create_ReturnsMethodForType(PaymentMethodType type, Type expected)
     {
-        var method = new PaymentMethodFactory().Create(type);
+        var method = Factory().Create(type);
 
         Assert.IsType(expected, method);
         Assert.Equal(type, method.Type);
@@ -29,12 +32,12 @@ public sealed class PaymentMethodFactoryTests
 
     [Fact]
     public void Create_RejectsUnknownType() =>
-        Assert.Throws<ArgumentOutOfRangeException>(() => new PaymentMethodFactory().Create((PaymentMethodType)99));
+        Assert.Throws<ArgumentOutOfRangeException>(() => Factory().Create((PaymentMethodType)99));
 
     [Fact]
     public async Task Decision_UsesMethodFromRequest()
     {
-        var decisions = new PaymentMethodDecisionService(new PaymentMethodFactory());
+        var decisions = new PaymentMethodDecisionService(Factory());
         var overLimit = CardPaymentMethod.PerTransactionLimit + 1;
 
         var wallet = await decisions.DecideAsync(Trip, Request(overLimit, PaymentMethodType.Wallet), TestContext.Current.CancellationToken);

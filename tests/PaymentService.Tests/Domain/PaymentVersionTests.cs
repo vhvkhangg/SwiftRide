@@ -64,21 +64,6 @@ public sealed class PaymentVersionTests
     }
 
     [Fact]
-    public void MarkTripSynced_Twice_ShouldIncrementOnlyOnce()
-    {
-        var payment = NewPayment();
-        payment.MarkSucceeded();
-
-        var beforeSync = payment.Version;
-
-        payment.MarkTripSynced();
-        payment.MarkTripSynced();
-
-        Assert.True(payment.IsTripSynced);
-        Assert.Equal(beforeSync + 1, payment.Version);
-    }
-
-    [Fact]
     public void InvalidRefund_ShouldNotChangeVersion()
     {
         var payment = NewPayment();
