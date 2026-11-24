@@ -1,6 +1,6 @@
 
 using SwiftRide.Contracts.Payments;
-using SwiftRide.PaymentService.Application.Messaging;
+using SwiftRide.PaymentService.Infrastructure.Messaging.Mappers;
 using Xunit;
 
 namespace SwiftRide.PaymentService.Tests.Application;

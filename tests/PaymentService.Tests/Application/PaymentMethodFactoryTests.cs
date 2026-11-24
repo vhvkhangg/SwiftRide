@@ -1,7 +1,7 @@
 using SwiftRide.Contracts.Payments;
 using SwiftRide.PaymentService.Application.DTOs;
 using SwiftRide.PaymentService.Application.Integrations;
-using SwiftRide.PaymentService.Application.Messaging;
+using SwiftRide.PaymentService.Infrastructure.Messaging.Mappers;
 using SwiftRide.PaymentService.Application.PaymentMethods;
 using SwiftRide.PaymentService.Application.Services;
 using SwiftRide.PaymentService.Domain.Enums;
