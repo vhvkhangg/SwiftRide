@@ -4,6 +4,7 @@ using SwiftRide.PaymentService.Domain.Entities;
 using SwiftRide.PaymentService.Domain.Enums;
 using SwiftRide.PaymentService.Domain.Repositories;
 using SwiftRide.PaymentService.Application.Exceptions;
+using SwiftRide.PaymentService.Domain.Exceptions;
 
 namespace SwiftRide.PaymentService.Application.Services;
 
@@ -105,8 +106,11 @@ public sealed class PaymentApplicationService : IPaymentApplicationService
 
             failed.MarkFailed(decision.FailureCode, decision.FailureReason);
 
-            await _payments.AddAsync(failed, cancellationToken);
-            await _payments.SaveChangesAsync(cancellationToken);
+            failed = await PersistPaymentAsync(
+                failed,
+                Array.Empty<LedgerEntry>(),
+                request,
+                cancellationToken);
 
             return PaymentResponse.From(failed);
         }
@@ -221,11 +225,70 @@ public sealed class PaymentApplicationService : IPaymentApplicationService
 
         payment.MarkSucceeded();
 
-        await _payments.AddAsync(payment, ct);
-        await _payments.AddLedgerEntriesAsync(entries, ct);
-        await _payments.SaveChangesAsync(ct);
+        return await PersistPaymentAsync(payment, entries, request, ct);
+    }
 
-        return payment;
+    private async Task<Payment> PersistPaymentAsync(
+        Payment payment,
+        IReadOnlyCollection<LedgerEntry> ledgerEntries,
+        CreatePaymentRequest request,
+        CancellationToken ct)
+    {
+        try
+        {
+            await _payments.AddAsync(payment, ct);
+            if (ledgerEntries.Count > 0)
+                await _payments.AddLedgerEntriesAsync(ledgerEntries, ct);
+            await _payments.SaveChangesAsync(ct);
+            return payment;
+        }
+        catch (DuplicateIdempotencyKeyException)
+        {
+            return await GetConcurrentIdempotentResultAsync(request, ct);
+        }
+        catch (TripAlreadyPaidException)
+        {
+            var existing = await _payments.GetByIdempotencyKeyAsync(request.IdempotencyKey, ct);
+            if (existing is not null)
+                return ValidateIdempotentResult(existing, request);
+
+            throw new PaymentCommandRejectedException(
+                "Trip đã có Payment Succeeded hoặc Refunded. " +
+                "Không thể thanh toán bằng IdempotencyKey khác.");
+        }
+    }
+
+    private async Task<Payment> GetConcurrentIdempotentResultAsync(
+        CreatePaymentRequest request,
+        CancellationToken ct)
+    {
+        var existing = await _payments.GetByIdempotencyKeyAsync(request.IdempotencyKey, ct);
+        if (existing is null)
+        {
+            throw new InvalidOperationException(
+                "Không tìm thấy Payment đã thắng cuộc đua idempotency.");
+        }
+
+        return ValidateIdempotentResult(existing, request);
+    }
+
+    private static Payment ValidateIdempotentResult(
+        Payment existing,
+        CreatePaymentRequest request)
+    {
+        if (!HasSamePayload(existing, request))
+        {
+            throw new PaymentCommandRejectedException(
+                "IdempotencyKey đã được sử dụng cho payload khác.");
+        }
+
+        if (existing.Status is not (PaymentStatus.Succeeded or PaymentStatus.Failed))
+        {
+            throw new PaymentCommandRejectedException(
+                $"Không thể xử lý lại Payment ở trạng thái '{existing.Status}'.");
+        }
+
+        return existing;
     }
 
     private static bool HasSamePayload(

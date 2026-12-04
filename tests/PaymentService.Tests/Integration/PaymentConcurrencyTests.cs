@@ -46,12 +46,10 @@ public sealed class PaymentConcurrencyTests
         var serviceA = new PaymentApplicationService(new PaymentRepository(dbA), fakeTrip, Decisions());
         var serviceB = new PaymentApplicationService(new PaymentRepository(dbB), fakeTrip, Decisions());
 
-        // Both read "no payment yet", then race on the unique idempotency key. The loser throws
-        // (the consumer's retry then returns the winner's payment), so exactly one row is written.
-        var attempts = await Task.WhenAll(
-            Attempt(serviceA.ProcessPaymentCommandAsync(request, ct)),
-            Attempt(serviceB.ProcessPaymentCommandAsync(request, ct)));
-        Assert.Contains(attempts, response => response is not null);
+        var responses = await Task.WhenAll(
+            serviceA.ProcessPaymentCommandAsync(request, ct),
+            serviceB.ProcessPaymentCommandAsync(request, ct));
+        Assert.Equal(responses[0].Id, responses[1].Id);
 
         await using var verify = new PaymentDbContext(options);
         var actual = await verify.Payments.AsNoTracking()
@@ -59,12 +57,6 @@ public sealed class PaymentConcurrencyTests
         var payment = Assert.Single(actual);
         Assert.Equal(PaymentStatus.Succeeded, payment.Status);
         Assert.Equal(2, await verify.LedgerEntries.CountAsync(x => x.PaymentId == payment.Id, ct));
-    }
-
-    private static async Task<PaymentResponse?> Attempt(Task<PaymentResponse> call)
-    {
-        try { return await call; }
-        catch (DbUpdateException) { return null; }
     }
 
     private sealed class BarrierTripClient : ITripServiceClient

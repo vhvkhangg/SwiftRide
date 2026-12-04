@@ -450,9 +450,22 @@ public sealed class PaymentApplicationServiceTests
 
 
     [Fact]
-    public async Task ProcessCommand_ConcurrentDuplicateKey_ShouldPropagate()
+    public async Task ProcessCommand_ConcurrentDuplicateKey_ShouldReuseWinner()
     {
         var (request, snapshot) = NewRequest();
+        var winner = Payment.Create(
+            request.TripId,
+            request.Amount,
+            request.IdempotencyKey,
+            request.PayerAccount,
+            request.PayeeAccount);
+        winner.MarkSucceeded();
+
+        _repo.SetupSequence(x => x.GetByIdempotencyKeyAsync(
+                request.IdempotencyKey,
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync((Payment?)null)
+            .ReturnsAsync(winner);
         _trip.Setup(x => x.GetByIdAsync(
                 request.TripId,
                 It.IsAny<CancellationToken>()))
@@ -462,11 +475,11 @@ public sealed class PaymentApplicationServiceTests
             .ThrowsAsync(new DuplicateIdempotencyKeyException(
                 new Exception("Simulated unique violation")));
 
-        await Assert.ThrowsAsync<DuplicateIdempotencyKeyException>(
-            () => _service.ProcessPaymentCommandAsync(
-                request,
-                TestContext.Current.CancellationToken));
+        var response = await _service.ProcessPaymentCommandAsync(
+            request,
+            TestContext.Current.CancellationToken);
 
+        Assert.Equal(winner.Id, response.Id);
         _trip.Verify(x => x.GetByIdAsync(
             request.TripId,
             It.IsAny<CancellationToken>()), Times.Once);
@@ -571,17 +584,12 @@ public sealed class PaymentApplicationServiceTests
             .ThrowsAsync(new DuplicateIdempotencyKeyException(
                 new Exception("Simulated concurrent insert")));
 
-        await Assert.ThrowsAsync<DuplicateIdempotencyKeyException>(
-            () => _service.ProcessPaymentCommandAsync(
-                request,
-                TestContext.Current.CancellationToken));
-
-        var retry = await _service.ProcessPaymentCommandAsync(
+        var response = await _service.ProcessPaymentCommandAsync(
             request,
             TestContext.Current.CancellationToken);
 
-        Assert.Equal(winner.Id, retry.Id);
-        Assert.Equal("Succeeded", retry.Status);
+        Assert.Equal(winner.Id, response.Id);
+        Assert.Equal("Succeeded", response.Status);
         _repo.Verify(x => x.AddAsync(
             It.IsAny<Payment>(),
             It.IsAny<CancellationToken>()), Times.Once);
