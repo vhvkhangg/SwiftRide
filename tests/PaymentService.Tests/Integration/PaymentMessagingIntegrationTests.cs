@@ -120,7 +120,7 @@ public sealed class PaymentMessagingIntegrationTests
             .ReturnsAsync(trip);
 
         return decision is null
-            ? new PaymentApplicationService(new PaymentRepository(db), tripClient.Object)
+            ? new PaymentApplicationService(new PaymentRepository(db), tripClient.Object, Application.PaymentApplicationServiceTests.Decisions())
             : new PaymentApplicationService(new PaymentRepository(db), tripClient.Object, decision);
     }
 

@@ -2,7 +2,7 @@
 using MassTransit;
 using Moq;
 using SwiftRide.Contracts.Payments;
-using SwiftRide.PaymentService.Application.Consumers;
+using SwiftRide.PaymentService.Infrastructure.Messaging.Consumers;
 using SwiftRide.PaymentService.Application.DTOs;
 using SwiftRide.PaymentService.Application.Services;
 using Xunit;

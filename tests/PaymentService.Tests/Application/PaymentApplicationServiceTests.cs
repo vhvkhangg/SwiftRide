@@ -19,7 +19,7 @@ public sealed class PaymentApplicationServiceTests
 
     public PaymentApplicationServiceTests()
     {
-        _service = new PaymentApplicationService(_repo.Object, _trip.Object);
+        _service = new PaymentApplicationService(_repo.Object, _trip.Object, Decisions());
         _repo.Setup(x => x.AddAsync(It.IsAny<Payment>(), It.IsAny<CancellationToken>()))
             .Returns(Task.CompletedTask);
         _repo.Setup(x => x.AddLedgerEntriesAsync(
@@ -28,6 +28,10 @@ public sealed class PaymentApplicationServiceTests
         _repo.Setup(x => x.SaveChangesAsync(It.IsAny<CancellationToken>()))
             .Returns(Task.CompletedTask);
     }
+
+    /// <summary>Real Wallet/Card strategies, registered the same way as in Program.cs.</summary>
+    internal static IPaymentDecisionService Decisions() =>
+        new PaymentMethodDecisionService(PaymentMethodFactoryTests.Factory());
 
     private static (CreatePaymentRequest request, TripSnapshot trip) NewRequest()
     {
@@ -53,49 +57,7 @@ public sealed class PaymentApplicationServiceTests
     }
 
     [Fact]
-    public async Task Create_NewPayment_ShouldCommitLedgerThenSyncTrip()
-    {
-        var (request, snapshot) = NewRequest();
-        _trip.Setup(x => x.GetByIdAsync(request.TripId, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(snapshot);
-        _trip.Setup(x => x.MarkPaidAsync(request.TripId, It.IsAny<CancellationToken>()))
-            .Returns(Task.CompletedTask);
-
-        var result = await _service.CreatePaymentAsync(request, TestContext.Current.CancellationToken);
-
-        Assert.Equal(PaymentStatus.Succeeded.ToString(), result.Status);
-        Assert.True(result.IsTripSynced);
-        _repo.Verify(x => x.AddAsync(It.IsAny<Payment>(), It.IsAny<CancellationToken>()), Times.Once);
-        _repo.Verify(x => x.AddLedgerEntriesAsync(
-            It.Is<IEnumerable<LedgerEntry>>(e => e.Count() == 2 &&
-                e.Any(x => x.Account == request.PayerAccount && x.Type == LedgerEntryType.Debit) &&
-                e.Any(x => x.Account == request.PayeeAccount && x.Type == LedgerEntryType.Credit)),
-            It.IsAny<CancellationToken>()), Times.Once);
-        _repo.Verify(x => x.SaveChangesAsync(It.IsAny<CancellationToken>()), Times.Exactly(2));
-        _trip.Verify(x => x.MarkPaidAsync(request.TripId, It.IsAny<CancellationToken>()), Times.Once);
-    }
-
-    [Fact]
-    public async Task ExistingSyncedPayment_ShouldNotInsertOrCallback()
-    {
-        var (request, _) = NewRequest();
-        var existing = Payment.Create(request.TripId, request.Amount, request.IdempotencyKey,
-            request.PayerAccount, request.PayeeAccount);
-        existing.MarkSucceeded();
-        existing.MarkTripSynced();
-        _repo.Setup(x => x.GetByIdempotencyKeyAsync(request.IdempotencyKey,
-            It.IsAny<CancellationToken>())).ReturnsAsync(existing);
-
-        var response = await _service.CreatePaymentAsync(request, TestContext.Current.CancellationToken);
-
-        Assert.Equal(existing.Id, response.Id);
-        _repo.Verify(x => x.AddAsync(It.IsAny<Payment>(), It.IsAny<CancellationToken>()), Times.Never);
-        _repo.Verify(x => x.SaveChangesAsync(It.IsAny<CancellationToken>()), Times.Never);
-        _trip.Verify(x => x.MarkPaidAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
-    }
-
-    [Fact]
-    public async Task ExistingKeyDifferentPayer_ShouldThrow()
+    public async Task ProcessCommand_ExistingKeyDifferentPayer_ShouldReject()
     {
         var (request, _) = NewRequest();
         var existing = Payment.Create(request.TripId, request.Amount, request.IdempotencyKey,
@@ -104,65 +66,9 @@ public sealed class PaymentApplicationServiceTests
         _repo.Setup(x => x.GetByIdempotencyKeyAsync(request.IdempotencyKey,
             It.IsAny<CancellationToken>())).ReturnsAsync(existing);
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            _service.CreatePaymentAsync(request, TestContext.Current.CancellationToken));
+        await Assert.ThrowsAsync<PaymentCommandRejectedException>(() =>
+            _service.ProcessPaymentCommandAsync(request, TestContext.Current.CancellationToken));
         _repo.Verify(x => x.AddAsync(It.IsAny<Payment>(), It.IsAny<CancellationToken>()), Times.Never);
-    }
-
-    [Fact]
-    public async Task CallbackFails_ThenRetry_ShouldNotAddLedgerTwice()
-    {
-        var (request, snapshot) = NewRequest();
-        Payment? persisted = null;
-        _repo.Setup(x => x.GetByIdempotencyKeyAsync(request.IdempotencyKey,
-            It.IsAny<CancellationToken>())).ReturnsAsync(() => persisted);
-        _repo.Setup(x => x.AddAsync(It.IsAny<Payment>(), It.IsAny<CancellationToken>()))
-            .Callback<Payment, CancellationToken>((p, _) => persisted = p)
-            .Returns(Task.CompletedTask);
-        _trip.Setup(x => x.GetByIdAsync(request.TripId, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(snapshot);
-        _trip.SetupSequence(x => x.MarkPaidAsync(request.TripId, It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new HttpRequestException("Simulated callback failure"))
-            .Returns(Task.CompletedTask);
-
-        await Assert.ThrowsAsync<HttpRequestException>(() =>
-            _service.CreatePaymentAsync(request, TestContext.Current.CancellationToken));
-        var saved = Assert.IsType<Payment>(persisted);
-        Assert.False(saved.IsTripSynced);
-        var retry = await _service.CreatePaymentAsync(request, TestContext.Current.CancellationToken);
-        Assert.Equal(saved.Id, retry.Id);
-        Assert.True(retry.IsTripSynced);
-        _repo.Verify(x => x.AddAsync(It.IsAny<Payment>(), It.IsAny<CancellationToken>()), Times.Once);
-        _repo.Verify(x => x.AddLedgerEntriesAsync(
-            It.IsAny<IEnumerable<LedgerEntry>>(), It.IsAny<CancellationToken>()), Times.Once);
-        _repo.Verify(x => x.SaveChangesAsync(It.IsAny<CancellationToken>()), Times.Exactly(2));
-        _trip.Verify(x => x.MarkPaidAsync(request.TripId, It.IsAny<CancellationToken>()), Times.Exactly(2));
-    }
-
-    [Fact]
-    public async Task DuplicateInsert_WhenOtherRequestWins_ShouldReloadSamePayment()
-    {
-        var (request, snapshot) = NewRequest();
-        var winner = Payment.Create(request.TripId, request.Amount, request.IdempotencyKey,
-            request.PayerAccount, request.PayeeAccount);
-        winner.MarkSucceeded();
-        _repo.SetupSequence(x => x.GetByIdempotencyKeyAsync(request.IdempotencyKey,
-                It.IsAny<CancellationToken>()))
-            .ReturnsAsync((Payment?)null)
-            .ReturnsAsync(winner);
-        _trip.Setup(x => x.GetByIdAsync(request.TripId, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(snapshot);
-        _trip.Setup(x => x.MarkPaidAsync(request.TripId, It.IsAny<CancellationToken>()))
-            .Returns(Task.CompletedTask);
-        _repo.SetupSequence(x => x.SaveChangesAsync(It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new DuplicateIdempotencyKeyException(new Exception("23505")))
-            .Returns(Task.CompletedTask);
-
-        var result = await _service.CreatePaymentAsync(request, TestContext.Current.CancellationToken);
-        Assert.Equal(winner.Id, result.Id);
-        Assert.True(result.IsTripSynced);
-        _repo.Verify(x => x.AddLedgerEntriesAsync(
-            It.IsAny<IEnumerable<LedgerEntry>>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
@@ -187,20 +93,6 @@ public sealed class PaymentApplicationServiceTests
                 e.Any(x => x.Type == LedgerEntryType.Credit && x.Account == "rider-001") &&
                 e.Any(x => x.Type == LedgerEntryType.Debit && x.Account == "driver-001")),
             It.IsAny<CancellationToken>()), Times.Once);
-    }
-
-    [Fact]
-    public async Task Reconcile_SucceededUnsynced_ShouldMarkSynced()
-    {
-        var p = Payment.Create(Guid.NewGuid(), 100_000m, "reconcile-key", "rider-001", "driver-001");
-        p.MarkSucceeded();
-        _repo.Setup(x => x.GetByIdAsync(p.Id, It.IsAny<CancellationToken>())).ReturnsAsync(p);
-        _trip.Setup(x => x.MarkPaidAsync(p.TripId, It.IsAny<CancellationToken>()))
-            .Returns(Task.CompletedTask);
-
-        var result = await _service.ReconcilePaymentAsync(p.Id, TestContext.Current.CancellationToken);
-        Assert.True(result.IsTripSynced);
-        _repo.Verify(x => x.SaveChangesAsync(It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
@@ -233,133 +125,16 @@ public sealed class PaymentApplicationServiceTests
     }
 
     [Fact]
-    public async Task Create_SameTripDifferentKey_ShouldReject()
-    {
-        var tripId = Guid.NewGuid();
-        var existing = NewSucceededPayment(tripId);
-
-        var request = new CreatePaymentRequest(
-            tripId,
-            100_000m,
-            "different-key",
-            "rider-001",
-            "driver-001");
-
-        _repo.Setup(x => x.GetByIdempotencyKeyAsync(
-                request.IdempotencyKey,
-                It.IsAny<CancellationToken>()))
-            .ReturnsAsync((Payment?)null);
-
-        _repo.Setup(x => x.GetSettledByTripIdAsync(
-                tripId,
-                It.IsAny<CancellationToken>()))
-            .ReturnsAsync(existing);
-
-        await Assert.ThrowsAsync<InvalidOperationException>(
-            () => _service.CreatePaymentAsync(
-                request, TestContext.Current.CancellationToken));
-
-        _repo.Verify(x => x.AddAsync(
-            It.IsAny<Payment>(),
-            It.IsAny<CancellationToken>()), Times.Never);
-
-        _trip.Verify(x => x.GetByIdAsync(
-            It.IsAny<Guid>(),
-            It.IsAny<CancellationToken>()), Times.Never);
-    }
-
-    [Fact]
-    public async Task Create_DatabaseTripConflict_ShouldReject()
-    {
-        var tripId = Guid.NewGuid();
-        var riderId = Guid.NewGuid();
-        var driverId = Guid.NewGuid();
-
-        var request = new CreatePaymentRequest(
-            tripId,
-            100_000m,
-            "another-key",
-            $"rider-{riderId:D}",
-            $"driver-{driverId:D}");
-
-        var snapshot = new TripSnapshot(
-            tripId,
-            riderId,
-            driverId,
-            100_000m,
-            TripStatusCode.PaymentPending);
-
-        _repo.Setup(x => x.GetByIdempotencyKeyAsync(
-                request.IdempotencyKey,
-                It.IsAny<CancellationToken>()))
-            .ReturnsAsync((Payment?)null);
-
-        _repo.Setup(x => x.GetSettledByTripIdAsync(
-                tripId,
-                It.IsAny<CancellationToken>()))
-            .ReturnsAsync((Payment?)null);
-
-        _trip.Setup(x => x.GetByIdAsync(
-                tripId,
-                It.IsAny<CancellationToken>()))
-            .ReturnsAsync(snapshot);
-
-        _repo.Setup(x => x.SaveChangesAsync(
-                It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new TripAlreadyPaidException(
-                new Exception("Simulated unique violation")));
-
-        await Assert.ThrowsAsync<InvalidOperationException>(
-            () => _service.CreatePaymentAsync(
-                request, TestContext.Current.CancellationToken));
-
-        _trip.Verify(x => x.MarkPaidAsync(
-            It.IsAny<Guid>(),
-            It.IsAny<CancellationToken>()), Times.Never);
-    }
-
-    [Fact]
-    public async Task Create_SameKeyExisting_ShouldReturnExisting()
-    {
-        var tripId = Guid.NewGuid();
-        var existing = NewSucceededPayment(tripId);
-        existing.MarkTripSynced();
-
-        var request = new CreatePaymentRequest(
-            tripId,
-            existing.Amount,
-            existing.IdempotencyKey,
-            existing.PayerAccount,
-            existing.PayeeAccount);
-
-        _repo.Setup(x => x.GetByIdempotencyKeyAsync(
-                request.IdempotencyKey,
-                It.IsAny<CancellationToken>()))
-            .ReturnsAsync(existing);
-
-        var result = await _service.CreatePaymentAsync(
-            request, TestContext.Current.CancellationToken);
-
-        Assert.Equal(existing.Id, result.Id);
-        Assert.True(result.IsTripSynced);
-
-        _repo.Verify(x => x.GetSettledByTripIdAsync(
-            It.IsAny<Guid>(),
-            It.IsAny<CancellationToken>()), Times.Never);
-
-        _repo.Verify(x => x.AddAsync(
-            It.IsAny<Payment>(),
-            It.IsAny<CancellationToken>()), Times.Never);
-    }
-
-    [Fact]
     public async Task GetByTripId_Existing_ShouldReturnPayment()
     {
+        // The saga always pays with the canonical key, so the lookup is by that key only.
         var tripId = Guid.NewGuid();
-        var existing = NewSucceededPayment(tripId);
+        var key = $"trip-{tripId:N}-payment-v1";
+        var existing = Payment.Create(tripId, 100_000m, key, "rider-001", "driver-001");
+        existing.MarkSucceeded();
 
-        _repo.Setup(x => x.GetSettledByTripIdAsync(
-                tripId,
+        _repo.Setup(x => x.GetByIdempotencyKeyAsync(
+                key,
                 It.IsAny<CancellationToken>()))
             .ReturnsAsync(existing);
 
@@ -525,86 +300,6 @@ public sealed class PaymentApplicationServiceTests
     }
 
     [Fact]
-    public async Task ExistingPayment_SyncConflict_AlreadySynced_ShouldReturnLatest()
-    {
-        var (request, _) = NewRequest();
-        var stale = Payment.Create(request.TripId, request.Amount,
-            request.IdempotencyKey, request.PayerAccount, request.PayeeAccount);
-        stale.MarkSucceeded();
-
-        var latest = Payment.Create(request.TripId, request.Amount,
-            request.IdempotencyKey, request.PayerAccount, request.PayeeAccount);
-        latest.MarkSucceeded();
-        latest.MarkTripSynced();
-
-        _repo.Setup(x => x.GetByIdempotencyKeyAsync(
-                request.IdempotencyKey, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(stale);
-        _trip.Setup(x => x.MarkPaidAsync(request.TripId, It.IsAny<CancellationToken>()))
-            .Returns(Task.CompletedTask);
-        _repo.Setup(x => x.SaveChangesAsync(It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new ConcurrentPaymentUpdateException(new Exception("stale Version")));
-        _repo.Setup(x => x.GetByIdAsync(stale.Id, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(latest);
-
-        var result = await _service.CreatePaymentAsync(request, TestContext.Current.CancellationToken);
-
-        Assert.True(result.IsTripSynced);
-        Assert.Equal(latest.Id, result.Id);
-        _repo.Verify(x => x.GetByIdAsync(stale.Id, It.IsAny<CancellationToken>()), Times.Once);
-        _trip.Verify(x => x.MarkPaidAsync(request.TripId, It.IsAny<CancellationToken>()), Times.Once);
-        _repo.Verify(x => x.AddAsync(It.IsAny<Payment>(), It.IsAny<CancellationToken>()), Times.Never);
-    }
-
-    [Fact]
-    public async Task ExistingPayment_SyncConflict_StillUnsynced_ShouldPropagate()
-    {
-        var (request, _) = NewRequest();
-        var stale = Payment.Create(request.TripId, request.Amount,
-            request.IdempotencyKey, request.PayerAccount, request.PayeeAccount);
-        stale.MarkSucceeded();
-        var latest = Payment.Create(request.TripId, request.Amount,
-            request.IdempotencyKey, request.PayerAccount, request.PayeeAccount);
-        latest.MarkSucceeded();
-
-        _repo.Setup(x => x.GetByIdempotencyKeyAsync(
-                request.IdempotencyKey, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(stale);
-        _trip.Setup(x => x.MarkPaidAsync(request.TripId, It.IsAny<CancellationToken>()))
-            .Returns(Task.CompletedTask);
-        _repo.Setup(x => x.SaveChangesAsync(It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new ConcurrentPaymentUpdateException(new Exception("stale Version")));
-        _repo.Setup(x => x.GetByIdAsync(stale.Id, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(latest);
-
-        await Assert.ThrowsAsync<ConcurrentPaymentUpdateException>(() =>
-            _service.CreatePaymentAsync(request, TestContext.Current.CancellationToken));
-        _repo.Verify(x => x.GetByIdAsync(stale.Id, It.IsAny<CancellationToken>()), Times.Once);
-    }
-
-    [Fact]
-    public async Task Reconcile_SyncConflict_AlreadySynced_ShouldReturnLatest()
-    {
-        var stale = NewSucceededPayment(Guid.NewGuid());
-        var latest = NewSucceededPayment(stale.TripId);
-        latest.MarkTripSynced();
-        _repo.SetupSequence(x => x.GetByIdAsync(stale.Id, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(stale)
-            .ReturnsAsync(latest);
-        _trip.Setup(x => x.MarkPaidAsync(stale.TripId, It.IsAny<CancellationToken>()))
-            .Returns(Task.CompletedTask);
-        _repo.Setup(x => x.SaveChangesAsync(It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new ConcurrentPaymentUpdateException(new Exception("stale Version")));
-
-        var result = await _service.ReconcilePaymentAsync(stale.Id, TestContext.Current.CancellationToken);
-
-        Assert.True(result.IsTripSynced);
-        Assert.Equal(latest.Id, result.Id);
-        _repo.Verify(x => x.GetByIdAsync(stale.Id, It.IsAny<CancellationToken>()), Times.Exactly(2));
-    }
-
-
-    [Fact]
     public async Task ProcessCommand_Card_StoresAndReturnsTheMethod()
     {
         var (request, snapshot) = NewRequest();
@@ -680,9 +375,6 @@ public sealed class PaymentApplicationServiceTests
         _trip.Verify(x => x.GetByIdAsync(
             request.TripId,
             It.IsAny<CancellationToken>()), Times.Once);
-        _trip.Verify(x => x.MarkPaidAsync(
-            It.IsAny<Guid>(),
-            It.IsAny<CancellationToken>()), Times.Never);
         _trip.VerifyNoOtherCalls();
     }
 
@@ -758,9 +450,22 @@ public sealed class PaymentApplicationServiceTests
 
 
     [Fact]
-    public async Task ProcessCommand_ConcurrentDuplicateKey_ShouldPropagate()
+    public async Task ProcessCommand_ConcurrentDuplicateKey_ShouldReuseWinner()
     {
         var (request, snapshot) = NewRequest();
+        var winner = Payment.Create(
+            request.TripId,
+            request.Amount,
+            request.IdempotencyKey,
+            request.PayerAccount,
+            request.PayeeAccount);
+        winner.MarkSucceeded();
+
+        _repo.SetupSequence(x => x.GetByIdempotencyKeyAsync(
+                request.IdempotencyKey,
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync((Payment?)null)
+            .ReturnsAsync(winner);
         _trip.Setup(x => x.GetByIdAsync(
                 request.TripId,
                 It.IsAny<CancellationToken>()))
@@ -770,17 +475,14 @@ public sealed class PaymentApplicationServiceTests
             .ThrowsAsync(new DuplicateIdempotencyKeyException(
                 new Exception("Simulated unique violation")));
 
-        await Assert.ThrowsAsync<DuplicateIdempotencyKeyException>(
-            () => _service.ProcessPaymentCommandAsync(
-                request,
-                TestContext.Current.CancellationToken));
+        var response = await _service.ProcessPaymentCommandAsync(
+            request,
+            TestContext.Current.CancellationToken);
 
+        Assert.Equal(winner.Id, response.Id);
         _trip.Verify(x => x.GetByIdAsync(
             request.TripId,
             It.IsAny<CancellationToken>()), Times.Once);
-        _trip.Verify(x => x.MarkPaidAsync(
-            It.IsAny<Guid>(),
-            It.IsAny<CancellationToken>()), Times.Never);
         _trip.VerifyNoOtherCalls();
     }
 
@@ -882,17 +584,12 @@ public sealed class PaymentApplicationServiceTests
             .ThrowsAsync(new DuplicateIdempotencyKeyException(
                 new Exception("Simulated concurrent insert")));
 
-        await Assert.ThrowsAsync<DuplicateIdempotencyKeyException>(
-            () => _service.ProcessPaymentCommandAsync(
-                request,
-                TestContext.Current.CancellationToken));
-
-        var retry = await _service.ProcessPaymentCommandAsync(
+        var response = await _service.ProcessPaymentCommandAsync(
             request,
             TestContext.Current.CancellationToken);
 
-        Assert.Equal(winner.Id, retry.Id);
-        Assert.Equal("Succeeded", retry.Status);
+        Assert.Equal(winner.Id, response.Id);
+        Assert.Equal("Succeeded", response.Status);
         _repo.Verify(x => x.AddAsync(
             It.IsAny<Payment>(),
             It.IsAny<CancellationToken>()), Times.Once);
@@ -901,9 +598,6 @@ public sealed class PaymentApplicationServiceTests
         _trip.Verify(x => x.GetByIdAsync(
             request.TripId,
             It.IsAny<CancellationToken>()), Times.Once);
-        _trip.Verify(x => x.MarkPaidAsync(
-            It.IsAny<Guid>(),
-            It.IsAny<CancellationToken>()), Times.Never);
         _trip.VerifyNoOtherCalls();
     }
 
@@ -926,9 +620,6 @@ public sealed class PaymentApplicationServiceTests
         _trip.Verify(x => x.GetByIdAsync(
             request.TripId,
             It.IsAny<CancellationToken>()), Times.Once);
-        _trip.Verify(x => x.MarkPaidAsync(
-            It.IsAny<Guid>(),
-            It.IsAny<CancellationToken>()), Times.Never);
         _trip.VerifyNoOtherCalls();
     }
 
@@ -1026,8 +717,6 @@ public sealed class PaymentApplicationServiceTests
             It.IsAny<CancellationToken>()), Times.Never);
         _repo.Verify(x => x.SaveChangesAsync(
             It.IsAny<CancellationToken>()), Times.Once);
-        _trip.Verify(x => x.MarkPaidAsync(
-            It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
         decision.VerifyAll();
     }
 
@@ -1120,8 +809,6 @@ public sealed class PaymentApplicationServiceTests
             It.IsAny<CancellationToken>()), Times.Never);
         _repo.Verify(x => x.SaveChangesAsync(
             It.IsAny<CancellationToken>()), Times.Never);
-        _trip.Verify(x => x.MarkPaidAsync(
-            It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
